@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.mau.fi/util/exslices"
 	"go.mau.fi/util/exsync"
 
 	"go.mau.fi/whatsmeow/store"
@@ -695,6 +696,8 @@ func (s *SQLStore) PutContactName(ctx context.Context, user types.JID, firstName
 
 const contactBatchSize = 300
 
+// putContactNamesBatch inserts one batch of contacts. The caller must have removed duplicate
+// JIDs already: Postgres rejects an ON CONFLICT DO UPDATE that touches the same row twice.
 func (s *SQLStore) putContactNamesBatch(tx pgx.Tx, ctx context.Context, contacts []store.ContactEntry) error {
 	values := make([]any, 2, 2+len(contacts)*3)
 	queryParts := make([]string, 0, len(contacts))
@@ -702,17 +705,11 @@ func (s *SQLStore) putContactNamesBatch(tx pgx.Tx, ctx context.Context, contacts
 	values[1] = s.JID
 	placeholderSyntax := "($1, $2, $%d, $%d, $%d)"
 	i := 0
-	handledContacts := make(map[types.JID]struct{}, len(contacts))
 	for _, contact := range contacts {
 		if contact.JID.IsEmpty() {
 			s.log.Warnf("Empty contact info in mass insert: %+v", contact)
 			continue
 		}
-		if _, alreadyHandled := handledContacts[contact.JID]; alreadyHandled {
-			s.log.Warnf("Duplicate contact info for %s in mass insert", contact.JID)
-			continue
-		}
-		handledContacts[contact.JID] = struct{}{}
 		baseIndex := i*3 + 2
 		values = append(values, contact.JID.String(), contact.FirstName, contact.FullName)
 		queryParts = append(queryParts, fmt.Sprintf(placeholderSyntax, baseIndex+1, baseIndex+2, baseIndex+3))
@@ -728,6 +725,17 @@ func (s *SQLStore) putContactNamesBatch(tx pgx.Tx, ctx context.Context, contacts
 func (s *SQLStore) PutAllContactNames(ctx context.Context, contacts []store.ContactEntry) error {
 	if len(contacts) == 0 {
 		return nil
+	}
+	origLen := len(contacts)
+	// Deduplication keeps the first entry, but the last one is the newest. It has to cover
+	// the whole input rather than one batch at a time: ON CONFLICT lets the last batch win,
+	// which after the reversal would be the oldest entry.
+	slices.Reverse(contacts)
+	contacts = exslices.DeduplicateUnsortedOverwriteFunc(contacts, func(t store.ContactEntry) types.JID {
+		return t.JID
+	})
+	if origLen != len(contacts) {
+		s.log.Warnf("%d duplicate contacts found in PutAllContactNames", origLen-len(contacts))
 	}
 	tx, err := s.dbPool.Begin(ctx)
 	if err != nil {
@@ -863,6 +871,9 @@ const (
 	getChatSettingsQuery = `
 		SELECT muted_until, pinned, archived FROM whatsmeow_chat_settings WHERE business_id=$1 AND our_jid=$2 AND chat_jid=$3
 	`
+	getWASARootSecretIDQuery = `
+		SELECT wasa_root_secret_id FROM whatsmeow_chat_settings WHERE business_id=$1 AND our_jid=$2 AND chat_jid=$3
+	`
 )
 
 func (s *SQLStore) PutMutedUntil(ctx context.Context, chat types.JID, mutedUntil time.Time) error {
@@ -884,6 +895,19 @@ func (s *SQLStore) PutPinned(ctx context.Context, chat types.JID, pinned bool) e
 func (s *SQLStore) PutArchived(ctx context.Context, chat types.JID, archived bool) error {
 	_, err := s.dbPool.Exec(ctx, fmt.Sprintf(putChatSettingQuery, "archived"), s.businessId, s.JID, chat, archived)
 	return err
+}
+
+func (s *SQLStore) PutWASARootSecretID(ctx context.Context, chat types.JID, id types.MessageID) error {
+	_, err := s.dbPool.Exec(ctx, fmt.Sprintf(putChatSettingQuery, "wasa_root_secret_id"), s.businessId, s.JID, chat, id)
+	return err
+}
+
+func (s *SQLStore) GetWASARootSecretID(ctx context.Context, chat types.JID) (id types.MessageID, err error) {
+	err = s.dbPool.QueryRow(ctx, getWASARootSecretIDQuery, s.businessId, s.JID, chat).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	return
 }
 
 func (s *SQLStore) GetChatSettings(ctx context.Context, chat types.JID) (settings types.LocalChatSettings, err error) {

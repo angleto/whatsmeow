@@ -82,6 +82,12 @@ type MsgBotInfo struct {
 	ClientThreadID string
 }
 
+type ScheduledMessageMeta struct {
+	ScheduledTimestamp time.Time
+	RevealKeyID        string
+	RevealKey          []byte
+}
+
 // MsgMetaInfo targets <meta>
 type MsgMetaInfo struct {
 	// Bot things
@@ -93,6 +99,8 @@ type MsgMetaInfo struct {
 
 	ThreadMessageID        MessageID
 	ThreadMessageSenderJID JID
+
+	ScheduledMessage *ScheduledMessageMeta
 }
 
 // MessageInfo contains metadata about an incoming message.
@@ -111,7 +119,7 @@ type MessageInfo struct {
 	MsgBotInfo  MsgBotInfo
 	MsgMetaInfo MsgMetaInfo
 
-	IsNewsletterStatus bool
+	StanzaTag string // message for normal messages, status for newsletters and status broadcasts, appdata for some other things
 
 	VerifiedName   *VerifiedName
 	DeviceSentMeta *DeviceSentMeta // Metadata for direct messages sent from another one of the user's own devices.

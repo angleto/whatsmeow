@@ -1,4 +1,4 @@
--- v0 -> v16 (compatible with v8+): Latest schema for multitenant setup
+-- v0 -> v17 (compatible with v8+): Latest schema for multitenant setup
 CREATE TABLE IF NOT EXISTS whatsmeow_device (
   	business_id TEXT NOT NULL,
 	jid TEXT NOT NULL,
@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS whatsmeow_chat_settings (
 	muted_until   BIGINT  NOT NULL DEFAULT 0,
 	pinned        BOOLEAN NOT NULL DEFAULT false,
 	archived      BOOLEAN NOT NULL DEFAULT false,
+	wasa_root_secret_id TEXT NOT NULL DEFAULT '',
 
 	PRIMARY KEY (business_id, our_jid, chat_jid),
 	FOREIGN KEY (business_id, our_jid) REFERENCES whatsmeow_device(business_id, jid) ON DELETE CASCADE ON UPDATE CASCADE

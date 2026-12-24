@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -159,6 +160,8 @@ type SendRequestExtra struct {
 	Meta *types.MsgMetaInfo
 	// use this only if you know what you are doing
 	AdditionalNodes *[]waBinary.Node
+
+	CheckPermissions bool
 }
 
 // SendMessage sends the given message.
@@ -247,12 +250,13 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 	}
 
 	if isBotMode {
-		// TODO Muse/Hatch messages need to be wrapped
-		//      They probably also don't have the same persona ID as Meta AI
-
 		if message.MessageContextInfo.BotMetadata == nil {
+			personaID := "867051314767696$760019659443059"
+			if to == types.MuseJID {
+				personaID = "1807055946647697$1"
+			}
 			message.MessageContextInfo.BotMetadata = &waAICommon.BotMetadata{
-				PersonaID: proto.String("867051314767696$760019659443059"),
+				PersonaID: new(personaID),
 			}
 		}
 
@@ -299,10 +303,10 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 	}
 
 	var groupParticipants []types.JID
+	var cachedData *groupMetaCache
 	if to.Server == types.GroupServer || to.Server == types.BroadcastServer {
 		start := time.Now()
 		if to.Server == types.GroupServer {
-			var cachedData *groupMetaCache
 			cachedData, err = cli.getCachedGroupData(ctx, to)
 			if err != nil {
 				err = fmt.Errorf("failed to get group members: %w", err)
@@ -332,6 +336,8 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 		if err != nil {
 			cli.Log.Warnf("Failed to get peer recipient PN for %s: %v", to, err)
 		}
+	} else if to.Server == types.BotServer {
+		ownID = cli.getOwnLID()
 	} else if to.Server == types.DefaultUserServer && !req.Peer {
 		start := time.Now()
 		var toLID types.JID
@@ -347,7 +353,7 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 				err = fmt.Errorf("failed to get user info for %s to fill LID cache: %w", to, err)
 				return
 			} else if toLID = info[to].LID; toLID.IsEmpty() {
-				err = fmt.Errorf("no LID found for %s from server", to)
+				err = fmt.Errorf("%w: no LID found for %s from server", ErrRecipientNotOnWhatsApp, to)
 				return
 			}
 		}
@@ -401,6 +407,10 @@ func (cli *Client) SendMessage(ctx context.Context, to types.JID, message *waE2E
 		} else {
 			cli.Log.Debugf("Stored message secret key for outgoing message %s", req.ID)
 		}
+	}
+
+	if req.CheckPermissions && !cachedData.CanSend(ownID, message) {
+		return resp, ErrNoPermissionInGroup
 	}
 
 	respChan := cli.waitResponse(req.ID)
@@ -500,14 +510,14 @@ func (cli *Client) RevokeMessage(ctx context.Context, chat types.JID, id types.M
 // for things such as replies, revocations and reactions.
 func (cli *Client) BuildMessageKey(chat, sender types.JID, id types.MessageID) *waCommon.MessageKey {
 	key := &waCommon.MessageKey{
-		FromMe:    proto.Bool(true),
-		ID:        proto.String(id),
-		RemoteJID: proto.String(chat.String()),
+		FromMe:    new(true),
+		ID:        new(id),
+		RemoteJID: new(chat.String()),
 	}
 	if !sender.IsEmpty() && sender.User != cli.getOwnID().User && sender.User != cli.getOwnLID().User {
-		key.FromMe = proto.Bool(false)
+		key.FromMe = new(false)
 		if chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer && chat.Server != types.MessengerServer {
-			key.Participant = proto.String(sender.ToNonAD().String())
+			key.Participant = new(sender.ToNonAD().String())
 		}
 	}
 	return key
@@ -542,8 +552,8 @@ func (cli *Client) BuildReaction(chat, sender types.JID, id types.MessageID, rea
 	return &waE2E.Message{
 		ReactionMessage: &waE2E.ReactionMessage{
 			Key:               cli.BuildMessageKey(chat, sender, id),
-			Text:              proto.String(reaction),
-			SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
+			Text:              new(reaction),
+			SenderTimestampMS: new(time.Now().UnixMilli()),
 		},
 	}
 }
@@ -582,12 +592,12 @@ func (cli *Client) BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageIn
 			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
 				PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_HISTORY_SYNC_ON_DEMAND.Enum(),
 				HistorySyncOnDemandRequest: &waE2E.PeerDataOperationRequestMessage_HistorySyncOnDemandRequest{
-					ChatJID:          proto.String(lastKnownMessageInfo.Chat.String()),
-					OldestMsgID:      proto.String(lastKnownMessageInfo.ID),
-					OldestMsgFromMe:  proto.Bool(lastKnownMessageInfo.IsFromMe),
-					OnDemandMsgCount: proto.Int32(int32(count)),
+					ChatJID:          new(lastKnownMessageInfo.Chat.String()),
+					OldestMsgID:      new(lastKnownMessageInfo.ID),
+					OldestMsgFromMe:  new(lastKnownMessageInfo.IsFromMe),
+					OnDemandMsgCount: new(int32(count)),
 					// Despite the field name saying "MS", this is actually supposed to contain seconds
-					OldestMsgTimestampMS: proto.Int64(lastKnownMessageInfo.Timestamp.Unix()),
+					OldestMsgTimestampMS: new(lastKnownMessageInfo.Timestamp.Unix()),
 				},
 			},
 		},
@@ -609,13 +619,13 @@ func (cli *Client) BuildEdit(chat types.JID, id types.MessageID, newContent *waE
 			Message: &waE2E.Message{
 				ProtocolMessage: &waE2E.ProtocolMessage{
 					Key: &waCommon.MessageKey{
-						FromMe:    proto.Bool(true),
-						ID:        proto.String(id),
-						RemoteJID: proto.String(chat.String()),
+						FromMe:    new(true),
+						ID:        new(id),
+						RemoteJID: new(chat.String()),
 					},
 					Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
 					EditedMessage: newContent,
-					TimestampMS:   proto.Int64(time.Now().UnixMilli()),
+					TimestampMS:   new(time.Now().UnixMilli()),
 				},
 			},
 		},
@@ -662,8 +672,8 @@ func (cli *Client) SetDisappearingTimer(ctx context.Context, chat types.JID, tim
 		_, err = cli.SendMessage(ctx, chat, &waE2E.Message{
 			ProtocolMessage: &waE2E.ProtocolMessage{
 				Type:                      waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum(),
-				EphemeralExpiration:       proto.Uint32(uint32(timer.Seconds())),
-				EphemeralSettingTimestamp: proto.Int64(settingTS.Unix()),
+				EphemeralExpiration:       new(uint32(timer.Seconds())),
+				EphemeralSettingTimestamp: new(settingTS.Unix()),
 			},
 		})
 	case types.GroupServer:
@@ -784,7 +794,7 @@ func (cli *Client) sendGroup(
 	}
 	skdMessage := &waE2E.Message{
 		SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{
-			GroupID:                             proto.String(to.String()),
+			GroupID:                             new(to.String()),
 			AxolotlSenderKeyDistributionMessage: signalSKDMessage.Serialize(),
 		},
 	}
@@ -868,9 +878,16 @@ func (cli *Client) sendDM(
 		return "", nil, err
 	}
 
+	recipientPlaintext := messagePlaintext
+	if to == types.MuseJID {
+		recipientPlaintext, err = cli.encryptWASAMessage(ctx, to, id, message)
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	node, allDevices, err := cli.prepareMessageNode(
 		ctx, to, id, message, []types.JID{to, ownID.ToNonAD()},
-		messagePlaintext, deviceSentMessagePlaintext, timings, extraParams,
+		recipientPlaintext, deviceSentMessagePlaintext, timings, extraParams,
 	)
 	if err != nil {
 		return "", nil, err
@@ -913,21 +930,12 @@ func (cli *Client) sendDM(
 }
 
 func getTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getTypeFromMessage(msg.ViewOnceMessageV2Extension.Message)
-	case msg.LottieStickerMessage != nil:
-		return getTypeFromMessage(msg.LottieStickerMessage.Message)
-	case msg.EphemeralMessage != nil:
-		return getTypeFromMessage(msg.EphemeralMessage.Message)
-	case msg.DocumentWithCaptionMessage != nil:
-		return getTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
+	case msg.EventMessage != nil, msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
+		return "event"
 	case msg.PollCreationMessage != nil, msg.PollUpdateMessage != nil:
 		return "poll"
 	case getMediaTypeFromMessage(msg) != "":
@@ -940,19 +948,8 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 }
 
 func getMediaTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.ViewOnceMessageV2Extension != nil:
-		return getMediaTypeFromMessage(msg.ViewOnceMessageV2Extension.Message)
-	case msg.LottieStickerMessage != nil:
-		return getMediaTypeFromMessage(msg.LottieStickerMessage.Message)
-	case msg.EphemeralMessage != nil:
-		return getMediaTypeFromMessage(msg.EphemeralMessage.Message)
-	case msg.DocumentWithCaptionMessage != nil:
-		return getMediaTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
 	case msg.ImageMessage != nil:
@@ -995,36 +992,20 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 }
 
 func getButtonTypeFromMessage(msg *waE2E.Message) string {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getButtonTypeFromMessage(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getButtonTypeFromMessage(msg.ViewOnceMessageV2.Message)
-	case msg.EphemeralMessage != nil:
-		return getButtonTypeFromMessage(msg.EphemeralMessage.Message)
 	case msg.ButtonsMessage != nil:
 		return "buttons"
-	case msg.ButtonsResponseMessage != nil:
-		return "buttons_response"
 	case msg.ListMessage != nil:
 		return "list"
-	case msg.ListResponseMessage != nil:
-		return "list_response"
-	case msg.InteractiveResponseMessage != nil:
-		return "interactive_response"
 	default:
 		return ""
 	}
 }
 
 func getButtonAttributes(msg *waE2E.Message) waBinary.Attrs {
+	msg = events.UnwrapMessage(msg)
 	switch {
-	case msg.ViewOnceMessage != nil:
-		return getButtonAttributes(msg.ViewOnceMessage.Message)
-	case msg.ViewOnceMessageV2 != nil:
-		return getButtonAttributes(msg.ViewOnceMessageV2.Message)
-	case msg.EphemeralMessage != nil:
-		return getButtonAttributes(msg.EphemeralMessage.Message)
 	case msg.TemplateMessage != nil:
 		return waBinary.Attrs{}
 	case msg.ListMessage != nil:
@@ -1062,6 +1043,8 @@ func getEditAttribute(msg *waE2E.Message) types.EditAttribute {
 		return types.EditAttributeSenderRevoke
 	case msg.PinInChatMessage != nil:
 		return types.EditAttributePinInChat
+	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
+		return types.EditAttributeMessageEdit
 	}
 	return types.EditAttributeEmpty
 }
@@ -1132,7 +1115,8 @@ func (cli *Client) getMessageContent(
 	if includeIdentity {
 		content = append(content, cli.makeDeviceIdentityNode())
 	}
-	if msgAttrs["type"] == "poll" {
+	switch msgAttrs["type"] {
+	case "poll":
 		pollType := "creation"
 		if message.PollUpdateMessage != nil {
 			pollType = "vote"
@@ -1141,6 +1125,17 @@ func (cli *Client) getMessageContent(
 			Tag: "meta",
 			Attrs: waBinary.Attrs{
 				"polltype": pollType,
+			},
+		})
+	case "event":
+		eventType := "creation"
+		if message.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
+			eventType = "edit"
+		}
+		content = append(content, waBinary.Node{
+			Tag: "meta",
+			Attrs: waBinary.Attrs{
+				"event_type": eventType,
 			},
 		})
 	}
@@ -1250,7 +1245,7 @@ func marshalMessage(to types.JID, message *waE2E.Message) (plaintext, dsmPlainte
 	if to.Server != types.GroupServer && to.Server != types.NewsletterServer {
 		dsmPlaintext, err = proto.Marshal(&waE2E.Message{
 			DeviceSentMessage: &waE2E.DeviceSentMessage{
-				DestinationJID: proto.String(to.String()),
+				DestinationJID: new(to.String()),
 				Message:        message,
 			},
 			MessageContextInfo: message.MessageContextInfo,
@@ -1385,12 +1380,6 @@ func (cli *Client) encryptMessageForDeviceAndWrap(
 	}, includeDeviceIdentity, nil
 }
 
-func copyAttrs(from, to waBinary.Attrs) {
-	for k, v := range from {
-		to[k] = v
-	}
-}
-
 func (cli *Client) encryptMessageForDevice(
 	ctx context.Context,
 	plaintext []byte,
@@ -1440,7 +1429,7 @@ func (cli *Client) encryptMessageForDevice(
 	if ciphertext.Type() == protocol.PREKEY_TYPE {
 		encAttrs["type"] = "pkmsg"
 	}
-	copyAttrs(extraAttrs, encAttrs)
+	maps.Copy(encAttrs, extraAttrs)
 
 	includeDeviceIdentity := encAttrs["type"] == "pkmsg" && cli.MessengerConfig == nil
 	return &waBinary.Node{

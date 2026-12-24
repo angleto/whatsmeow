@@ -32,7 +32,7 @@ import (
 // privacy-token-sender-timestamp, this branch stamps 15 for companion-meta-nonce, and
 // two different files were once both numbered 12), so a single high-water mark cannot
 // answer which files a given database has actually applied.
-const LatestVersion = 16
+const LatestVersion = 17
 
 // migrationAdvisoryLockID serializes concurrent Upgrade calls against one database.
 // Without it, several pods starting at once run the same CREATE INDEX IF NOT EXISTS
@@ -65,7 +65,7 @@ type migrationFile struct {
 // versionRegex matches SQL file names like "03-message-secrets.sql" or "00-latest-schema.sql"
 var versionRegex = regexp.MustCompile(`^(\d+)-.*\.sql$`)
 
-// latestSchemaHeaderRegex matches the "-- v0 -> v16" header of 00-latest-schema.sql.
+// latestSchemaHeaderRegex matches the "-- v0 -> vN" header of 00-latest-schema.sql.
 var latestSchemaHeaderRegex = regexp.MustCompile(`(?m)^--\s*v0\s*->\s*v(\d+)`)
 
 // loadMigrations loads and validates all SQL migration files from the embedded

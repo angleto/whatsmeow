@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"go.mau.fi/util/jsontime"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/whatsmeow/appstate"
@@ -70,7 +71,7 @@ func (cli *Client) handleEncryptNotification(ctx context.Context, node *waBinary
 	}
 }
 
-func (cli *Client) handleAppStateNotification(ctx context.Context, node *waBinary.Node) {
+func (cli *Client) handleAppStateNotification(ctx context.Context, node *waBinary.Node) bool {
 	for _, collection := range node.GetChildrenByTag("collection") {
 		ag := collection.AttrGetter()
 		name := appstate.WAPatchName(ag.String("name"))
@@ -80,11 +81,14 @@ func (cli *Client) handleAppStateNotification(ctx context.Context, node *waBinar
 		if errors.Is(err, ErrIQDisconnected) || errors.Is(err, ErrNotConnected) {
 			// There are some app state changes right before a remote logout, so stop syncing if we're disconnected.
 			cli.Log.Debugf("Failed to sync app state after notification: %v, not trying to sync other states", err)
-			return
+			return false
+		} else if errors.Is(err, ErrAppStateRateLimited) {
+			cli.Log.Debugf("Not syncing app state after notification: %v", err)
 		} else if err != nil {
 			cli.Log.Errorf("Failed to sync app state after notification: %v", err)
 		}
 	}
+	return true
 }
 
 func (cli *Client) handlePictureNotification(ctx context.Context, node *waBinary.Node) {
@@ -184,6 +188,34 @@ func (cli *Client) handleDeviceNotification(ctx context.Context, node *waBinary.
 			}
 		}
 	}
+}
+
+func (cli *Client) handleFBCallNotification(ctx context.Context, node *waBinary.Node) bool {
+	callEvent, ok := node.GetOptionalChildByTag("call_event")
+	if !ok {
+		cli.Log.Debugf("Got fb:call notification without call_event: %s", node)
+		return false
+	}
+	nag := node.AttrGetter()
+	ag := callEvent.AttrGetter()
+	evt := &events.FBCallEvent{
+		ID:             nag.String("id"),
+		From:           nag.JID("from"),
+		Chat:           ag.JID("jid"),
+		Actor:          ag.JID("event_actor_id"),
+		Timestamp:      ag.UnixMilli("event_time"),
+		CallType:       ag.String("call_type"),
+		EventType:      ag.String("event_type"),
+		Duration:       time.Duration(ag.OptionalInt("duration")) * time.Second,
+		ParentID:       ag.OptionalString("parent_id"),
+		ServerInfoData: ag.OptionalString("server_info_data"),
+		Data:           &callEvent,
+	}
+	if !nag.OK() || !ag.OK() {
+		cli.Log.Warnf("Failed to parse fb:call notification: %v %v", nag.Error(), ag.Error())
+		return false
+	}
+	return cli.dispatchEvent(evt)
 }
 
 func (cli *Client) handleFBDeviceNotification(ctx context.Context, node *waBinary.Node) {
@@ -365,6 +397,8 @@ func (cli *Client) parseNewsletterMessages(node *waBinary.Node) []*types.Newslet
 				}
 			case "views_count":
 				msg.ViewsCount = subchild.AttrGetter().Int("count")
+			case "forwards_count":
+				msg.ForwardsCount = subchild.AttrGetter().Int("count")
 			case "reactions":
 				msg.ReactionCounts = make(map[string]int)
 				for _, reaction := range subchild.GetChildren() {
@@ -381,10 +415,14 @@ func (cli *Client) parseNewsletterMessages(node *waBinary.Node) []*types.Newslet
 func (cli *Client) handleNewsletterNotification(ctx context.Context, node *waBinary.Node) {
 	ag := node.AttrGetter()
 	liveUpdates := node.GetChildByTag("live_updates")
+	messages, ok := liveUpdates.GetOptionalChildByTag("messages")
+	if !ok {
+		messages = liveUpdates
+	}
 	cli.dispatchEvent(&events.NewsletterLiveUpdate{
 		JID:      ag.JID("from"),
 		Time:     ag.UnixTime("t"),
-		Messages: cli.parseNewsletterMessages(&liveUpdates),
+		Messages: cli.parseNewsletterMessages(&messages),
 	})
 }
 
@@ -396,13 +434,16 @@ type newsletterEvent struct {
 	Join       *events.NewsletterJoin       `json:"xwa2_notify_newsletter_on_join"`
 	Leave      *events.NewsletterLeave      `json:"xwa2_notify_newsletter_on_leave"`
 	MuteChange *events.NewsletterMuteChange `json:"xwa2_notify_newsletter_on_mute_change"`
+	Milestone  *events.NewsletterMilestone  `json:"xwa2_notify_newsletter_milestone"`
 	// _on_admin_metadata_update -> id, thread_metadata, messages
 	// _on_metadata_update
 	// _on_state_change -> id, is_requestor, state
 	NotifyAccountReachoutTimelock *events.NotifyAccountReachoutTimelock `json:"xwa2_notify_account_reachout_timelock"`
+	ScheduledMessagePost          *events.ScheduledMessagePost          `json:"xwa2_notify_scheduled_message_post"`
+	ScheduledMessageReveal        *events.ScheduledMessageReveal        `json:"xwa2_notify_scheduled_message_reveal"`
 }
 
-func (cli *Client) handleMexNotification(ctx context.Context, node *waBinary.Node) {
+func (cli *Client) handleMexNotification(ctx context.Context, node *waBinary.Node) (cancelled bool) {
 	for _, child := range node.GetChildren() {
 		if child.Tag != "update" {
 			continue
@@ -430,11 +471,32 @@ func (cli *Client) handleMexNotification(ctx context.Context, node *waBinary.Nod
 		} else if wrapper.Data.MuteChange != nil {
 			wrapper.Data.MuteChange.Mex = mnd
 			cli.dispatchEvent(wrapper.Data.MuteChange)
+		} else if wrapper.Data.Milestone != nil {
+			wrapper.Data.Milestone.Mex = mnd
+			cli.dispatchEvent(wrapper.Data.Milestone)
 		} else if wrapper.Data.NotifyAccountReachoutTimelock != nil {
 			wrapper.Data.NotifyAccountReachoutTimelock.Mex = mnd
 			cli.dispatchEvent(wrapper.Data.NotifyAccountReachoutTimelock)
+		} else if post := wrapper.Data.ScheduledMessagePost; post != nil {
+			if post.RevealKeyID == "" || post.Status == "" {
+				cli.Log.Warnf("Scheduled message post notification missing rkid or status")
+				continue
+			}
+			post.Mex = mnd
+			cancelled = cli.dispatchEvent(post) || cancelled
+		} else if reveal := wrapper.Data.ScheduledMessageReveal; reveal != nil {
+			if reveal.RevealKeyID == "" || len(reveal.RevealKey) != 32 {
+				cli.Log.Warnf("Scheduled message reveal notification missing rkid or invalid reveal key length %d", len(reveal.RevealKey))
+				continue
+			}
+			if reveal.ScheduledTimestamp.Unix() <= 0 {
+				reveal.ScheduledTimestamp = jsontime.Unix{}
+			}
+			reveal.Mex = mnd
+			cancelled = cli.dispatchEvent(reveal) || cancelled
 		}
 	}
+	return
 }
 
 func (cli *Client) handleStatusNotification(ctx context.Context, node *waBinary.Node) {
@@ -468,13 +530,19 @@ func (cli *Client) handleNotification(ctx context.Context, node *waBinary.Node) 
 	case "encrypt":
 		go cli.handleEncryptNotification(ctx, node)
 	case "server_sync":
-		go cli.handleAppStateNotification(ctx, node)
+		if cli.SynchronousAck {
+			cancelled = !cli.handleAppStateNotification(ctx, node)
+		} else {
+			go cli.handleAppStateNotification(ctx, node)
+		}
 	case "account_sync":
 		go cli.handleAccountSyncNotification(ctx, node)
 	case "devices":
 		cli.handleDeviceNotification(ctx, node)
 	case "fbid:devices":
 		cli.handleFBDeviceNotification(ctx, node)
+	case "fb:call":
+		cancelled = cli.handleFBCallNotification(ctx, node)
 	case "w:gp2":
 		evt, lidPairs, redactedPhones, err := cli.parseGroupNotification(node)
 		if err != nil {
@@ -501,7 +569,7 @@ func (cli *Client) handleNotification(ctx context.Context, node *waBinary.Node) 
 	case "newsletter":
 		cli.handleNewsletterNotification(ctx, node)
 	case "mex":
-		cli.handleMexNotification(ctx, node)
+		cancelled = cli.handleMexNotification(ctx, node)
 	case "status":
 		cli.handleStatusNotification(ctx, node)
 	case "passkey_prologue_request":
