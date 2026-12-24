@@ -608,7 +608,7 @@ const (
 	`
 	putManyContactNamesQuery = `
 		INSERT INTO whatsmeow_contacts (business_id, our_jid, their_jid, first_name, full_name)
-		VALUES (%s)
+		VALUES %s
 		ON CONFLICT (business_id, our_jid, their_jid) DO UPDATE SET first_name=excluded.first_name, full_name=excluded.full_name
 	`
 	putRedactedPhoneQuery = `

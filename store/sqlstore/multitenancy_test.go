@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -259,6 +260,108 @@ func TestCrossTenantIsolation(t *testing.T) {
 			t.Error("Tenant2's key is incorrectly trusted in tenant1 - SECURITY BREACH!")
 		}
 	})
+
+	// Test 6: Test WASA root secret ID isolation. It lives in whatsmeow_chat_settings, so
+	// the same bot chat exists once per tenant.
+	t.Run("WASARootSecretIDIsolation", func(t *testing.T) {
+		store1 := sqlstore.NewSQLStore(container1, jid1)
+		store2 := sqlstore.NewSQLStore(container2, jid1)
+
+		botJID := types.NewJID("867051314767696", types.BotServer)
+
+		if err := store1.PutWASARootSecretID(ctx, botJID, "T1-SECRET"); err != nil {
+			t.Fatalf("Failed to put root secret ID in tenant1: %v", err)
+		}
+
+		// Tenant2 has not written anything yet, so it must see nothing at all.
+		id2, err := store2.GetWASARootSecretID(ctx, botJID)
+		if err != nil {
+			t.Fatalf("Failed to get root secret ID from tenant2: %v", err)
+		}
+		if id2 != "" {
+			t.Errorf("Tenant2 read root secret ID %q written by tenant1 - tenant isolation broken!", id2)
+		}
+
+		if err = store2.PutWASARootSecretID(ctx, botJID, "T2-SECRET"); err != nil {
+			t.Fatalf("Failed to put root secret ID in tenant2: %v", err)
+		}
+		id1, err := store1.GetWASARootSecretID(ctx, botJID)
+		if err != nil {
+			t.Fatalf("Failed to get root secret ID from tenant1: %v", err)
+		}
+		if id1 != "T1-SECRET" {
+			t.Errorf("Tenant1 root secret ID is %q after tenant2 wrote its own, want T1-SECRET", id1)
+		}
+	})
+}
+
+// TestPutAllContactNamesKeepsNewest checks that when the same contact appears more than
+// once in a mass insert, the last entry is the one stored, both when the duplicates fall in
+// the same insert batch and when they are far enough apart to land in different ones.
+func TestPutAllContactNamesKeepsNewest(t *testing.T) {
+	dbURL := getTestDatabaseURL()
+	if dbURL == "" {
+		t.Skip("Skipping contact deduplication test: no database URL provided (set TEST_DB_URL)")
+	}
+
+	ctx := context.Background()
+
+	dbPool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	defer dbPool.Close()
+
+	applySchema(t, dbPool)
+	clearTenants(t, dbPool, "contacts-tenant")
+
+	container := sqlstore.NewContainer(dbPool, "contacts-tenant", waLog.Noop)
+	jid, _ := types.ParseJID("contactsuser@whatsapp.net")
+	device := newTestDevice(container, jid)
+	if err = container.PutDevice(ctx, device); err != nil {
+		t.Fatalf("Failed to create device: %v", err)
+	}
+	defer container.DeleteDevice(ctx, device)
+
+	// Insert batches hold 300 contacts; 700 fillers keep the two "far" entries apart.
+	const fillers = 700
+	near := types.NewJID("1000", types.DefaultUserServer)
+	far := types.NewJID("2000", types.DefaultUserServer)
+	contacts := []store.ContactEntry{
+		{JID: far, FirstName: "old", FullName: "old far"},
+		{JID: near, FirstName: "old", FullName: "old near"},
+		{JID: near, FirstName: "new", FullName: "new near"},
+	}
+	for i := range fillers {
+		contacts = append(contacts, store.ContactEntry{
+			JID:      types.NewJID(strconv.Itoa(10000+i), types.DefaultUserServer),
+			FullName: "filler",
+		})
+	}
+	contacts = append(contacts, store.ContactEntry{JID: far, FirstName: "new", FullName: "new far"})
+
+	if err = sqlstore.NewSQLStore(container, jid).PutAllContactNames(ctx, contacts); err != nil {
+		t.Fatalf("Failed to put contacts: %v", err)
+	}
+
+	// Read back through a fresh store, whose contact cache is empty.
+	reader := sqlstore.NewSQLStore(container, jid)
+	for contactJID, want := range map[types.JID]string{near: "new near", far: "new far"} {
+		contact, err := reader.GetContact(ctx, contactJID)
+		if err != nil {
+			t.Fatalf("Failed to get contact %s: %v", contactJID, err)
+		}
+		if contact.FullName != want {
+			t.Errorf("Contact %s is %q, want %q", contactJID, contact.FullName, want)
+		}
+	}
+	all, err := reader.GetAllContacts(ctx)
+	if err != nil {
+		t.Fatalf("Failed to get all contacts: %v", err)
+	}
+	if len(all) != fillers+2 {
+		t.Errorf("Stored %d contacts, want %d", len(all), fillers+2)
+	}
 }
 
 // TestDeleteCascade tests that deleting a device cascades to all related data
