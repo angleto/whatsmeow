@@ -7,11 +7,13 @@
 package store
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 
@@ -75,6 +77,11 @@ func (vc WAVersionContainer) ProtoAppVersion() *waWa6.ClientPayload_UserAgent_Ap
 	}
 }
 
+// payloadLock guards waVersion, waVersionHash and the fields of BaseClientPayload and
+// DeviceProps that SetWAVersion and SetOSInfo replace. The version can be changed while other
+// clients in the same process are connecting, e.g. after the server rejects it as outdated.
+var payloadLock sync.RWMutex
+
 // waVersion is the WhatsApp web client version
 var waVersion = WAVersionContainer{2, 3000, 1060380832}
 
@@ -83,6 +90,8 @@ var waVersionHash = waVersion.Hash()
 
 // GetWAVersion gets the current WhatsApp web client version.
 func GetWAVersion() WAVersionContainer {
+	payloadLock.RLock()
+	defer payloadLock.RUnlock()
 	return waVersion
 }
 
@@ -94,6 +103,8 @@ func SetWAVersion(version WAVersionContainer) {
 	if version.IsZero() {
 		return
 	}
+	payloadLock.Lock()
+	defer payloadLock.Unlock()
 	waVersion = version
 	waVersionHash = version.Hash()
 	BaseClientPayload.UserAgent.AppVersion = waVersion.ProtoAppVersion()
@@ -157,6 +168,8 @@ var DeviceProps = &waCompanionReg.DeviceProps{
 }
 
 func SetOSInfo(name string, version [3]uint32) {
+	payloadLock.Lock()
+	defer payloadLock.Unlock()
 	DeviceProps.Os = &name
 	DeviceProps.Version.Primary = &version[0]
 	DeviceProps.Version.Secondary = &version[1]
@@ -179,7 +192,7 @@ func (device *Device) getRegistrationPayload() *waWa6.ClientPayload {
 		ESkeyID:     preKeyID[1:],
 		ESkeyVal:    device.SignedPreKey.Pub[:],
 		ESkeySig:    device.SignedPreKey.Signature[:],
-		BuildHash:   waVersionHash[:],
+		BuildHash:   bytes.Clone(waVersionHash[:]),
 		DeviceProps: deviceProps,
 	}
 	payload.Passive = new(false)
@@ -201,6 +214,8 @@ func (device *Device) getLoginPayload() *waWa6.ClientPayload {
 }
 
 func (device *Device) GetClientPayload() *waWa6.ClientPayload {
+	payloadLock.RLock()
+	defer payloadLock.RUnlock()
 	if device.ID != nil {
 		if *device.ID == types.EmptyJID {
 			panic(fmt.Errorf("GetClientPayload called with empty JID"))
